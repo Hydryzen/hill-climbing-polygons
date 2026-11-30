@@ -176,7 +176,7 @@ gcc -O3 -shared -fPIC optimized/renderer.c \
 ### Run the Final Optimized Implementation
 
 ```bash
-python3 optimized/algoritmoevolutivoC_incrementalcopia.py \
+python3 optimized/algoritmoevolutivoC.py \
     ruka_referencia.png \
     --renderer c \
     --attempts 10000 \
