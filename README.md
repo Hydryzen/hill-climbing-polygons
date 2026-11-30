@@ -10,7 +10,7 @@ The algorithm takes a reference image and generates an approximate representatio
 
 The project includes an original Python implementation and an optimized implementation using a custom C rendering engine integrated with Python through `ctypes`.
 
-The C implementation uses incremental buffer updates to avoid rebuilding the entire rendering state after every mutation.
+The optimized implementation combines local region rendering with incremental buffer updates to reduce computational overhead during the optimization process.
 
 ## Results
 
@@ -37,18 +37,14 @@ hill-climbing-polygons/
     └── tests/
         ├── test_renderer.py
         ├── benchmark_renderer.py
-        ├── comparar_100k.sh
-        ├── comparar_python_incremental.sh
-        └── comparar_checkpoints.py
+        └── comparar_100k.sh
 ```
 
 The root directory contains the original Python implementation and the reference image.
 
 The `optimized/` directory contains the optimized implementations. Python handles the optimization logic, while the custom C renderer executes the computationally intensive rendering operations.
 
-The C implementation uses incremental rendering buffers, updating only the data associated with a modified polygon whenever possible. Structural changes, such as adding or reordering polygons, are handled separately.
-
-The `tests/` directory contains rendering equivalence tests, performance benchmarks, and scripts for comparing optimization results.
+The `tests/` directory contains rendering equivalence tests and performance benchmarks.
 
 ## Design Decisions
 
@@ -78,11 +74,11 @@ The initial C implementation rebuilt the rendering buffers whenever the polygon 
 
 The incremental implementation reduces this overhead by detecting single-polygon modifications and updating only the corresponding buffer segment.
 
-When a mutation is rejected, the previous rendering state is restored. When accepted, the pending changes are committed.
+When a mutation is accepted, the pending buffer changes are committed. When rejected, the previous rendering state is restored.
 
-Structural modifications, such as adding or reordering polygons, use a separate buffer update path to preserve consistency.
+Structural modifications, such as adding or reordering polygons, are handled separately to maintain consistency.
 
-This approach substantially reduces the overhead associated with preparing rendering data for each mutation.
+This approach avoids unnecessary buffer reconstruction and significantly reduces the overhead of each optimization iteration.
 
 ### Checkpointing
 
@@ -181,40 +177,4 @@ gcc -O3 -shared -fPIC optimized/renderer.c \
 ### Run the Optimized Implementation
 
 ```bash
-python3 optimized/algoritmoevolutivoC.py \
-    --renderer c \
-    --attempts 100000 \
-    --n 600 \
-    --seed 42 \
-    --out results/c
-```
-
-The reference image defaults to `ruka_referencia.png` in the project root.
-
-## Testing
-
-Run the renderer equivalence tests:
-
-```bash
-python3 optimized/tests/test_renderer.py
-```
-
-Run the isolated renderer benchmark:
-
-```bash
-python3 optimized/tests/benchmark_renderer.py
-```
-
-Run the Python versus incremental C comparison:
-
-```bash
-bash optimized/tests/comparar_python_incremental.sh
-```
-
-Compare the generated checkpoints:
-
-```bash
-python3 optimized/tests/comparar_checkpoints.py
-```
-
-The renderer tests verify pixel-level equivalence against Pillow in the tested configurations. The checkpoint comparison script checks optimization metadata, polygon configurations, and reconstructed images.
+python3 optimized/algoritmoe
