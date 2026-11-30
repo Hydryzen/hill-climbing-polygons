@@ -1,4 +1,3 @@
-
 import argparse
 import os
 import pickle
@@ -31,6 +30,7 @@ class Poly:
     def clone(self):
         return Poly(list(self.pts), self.color, self.alpha, self.kind)
 
+
 class CRenderer:
     def __init__(self, library_path=None):
         if library_path is None:
@@ -60,27 +60,25 @@ class CRenderer:
             ctypes.c_int,
             ctypes.c_int,
         ]
-
         self.lib.render_region_local.restype = None
 
-    def render(self, background, polys, image_width, image_height,
-               x0, y0, x1, y1):
+        # Estado aceptado del renderer.
+        self._polys = None
+        self._buffers = None
 
-        rw = x1 - x0
-        rh = y1 - y0
+        # Transacción pendiente.
+        self._pending = None
 
+    def _build_buffers(self, polys):
         polygon_count = len(polys)
-
         total_points = sum(len(p.pts) for p in polys)
 
-        # Buffers contiguos para C.
         vertices = np.empty(max(1, total_points * 2), dtype=np.int32)
         offsets = np.empty(polygon_count + 1, dtype=np.int32)
         colors = np.empty(max(1, polygon_count * 3), dtype=np.uint8)
         alphas = np.empty(max(1, polygon_count), dtype=np.uint8)
 
         offsets[0] = 0
-
         point_cursor = 0
 
         for i, p in enumerate(polys):
@@ -90,9 +88,18 @@ class CRenderer:
                 point_cursor += 1
 
             offsets[i + 1] = point_cursor
-
             colors[i * 3:i * 3 + 3] = p.color
             alphas[i] = p.alpha
+
+        return vertices, offsets, colors, alphas
+
+    def _call_c(self, background, buffers, polygon_count,
+                image_width, image_height, x0, y0, x1, y1):
+
+        vertices, offsets, colors, alphas = buffers
+
+        rw = x1 - x0
+        rh = y1 - y0
 
         output = np.empty((rh, rw, 3), dtype=np.float32)
 
@@ -117,6 +124,179 @@ class CRenderer:
         )
 
         return output
+
+    def _same_order(self, polys):
+        return (
+            self._polys is not None
+            and len(polys) == len(self._polys)
+            and all(a is b for a, b in zip(polys, self._polys))
+        )
+
+    def _find_single_replacement(self, polys):
+        if self._polys is None or len(polys) != len(self._polys):
+            return None
+
+        changed = []
+
+        for i, (old, new) in enumerate(zip(self._polys, polys)):
+            if old is not new:
+                changed.append(i)
+
+                if len(changed) > 1:
+                    return None
+
+        if len(changed) != 1:
+            return None
+
+        i = changed[0]
+        old = self._polys[i]
+        new = polys[i]
+
+        # Los buffers solo pueden actualizarse directamente
+        # si el número de puntos no cambia.
+        if len(old.pts) != len(new.pts):
+            return None
+
+        return i, old, new
+
+    def render(self, background, polys, image_width, image_height,
+               x0, y0, x1, y1):
+
+        if self._pending is not None:
+            raise RuntimeError(
+                "Hay una transacción anterior sin resolver"
+            )
+
+        polygon_count = len(polys)
+        candidate = tuple(polys)
+
+        # Primera renderización: construir el estado inicial.
+        if self._buffers is None:
+            buffers = self._build_buffers(candidate)
+
+            output = self._call_c(
+                background, buffers, polygon_count,
+                image_width, image_height,
+                x0, y0, x1, y1
+            )
+
+            self._polys = candidate
+            self._buffers = buffers
+
+            return output
+
+        # No ha cambiado ningún polígono ni su orden.
+        if self._same_order(candidate):
+            return self._call_c(
+                background, self._buffers, polygon_count,
+                image_width, image_height,
+                x0, y0, x1, y1
+            )
+
+        replacement = self._find_single_replacement(candidate)
+
+        # Caso incremental: se ha modificado un único polígono.
+        if replacement is not None:
+            i, old, new = replacement
+
+            vertices, offsets, colors, alphas = self._buffers
+
+            start = int(offsets[i])
+            end = int(offsets[i + 1])
+
+            old_vertices = vertices[start * 2:end * 2].copy()
+            old_colors = colors[i * 3:i * 3 + 3].copy()
+            old_alpha = alphas[i].copy()
+
+            self._pending = {
+                "type": "replacement",
+                "candidate": candidate,
+                "index": i,
+                "start": start,
+                "end": end,
+                "old_vertices": old_vertices,
+                "old_colors": old_colors,
+                "old_alpha": old_alpha,
+            }
+
+            try:
+                for j, (px, py) in enumerate(new.pts):
+                    pos = (start + j) * 2
+                    vertices[pos] = px
+                    vertices[pos + 1] = py
+
+                colors[i * 3:i * 3 + 3] = new.color
+                alphas[i] = new.alpha
+
+                output = self._call_c(
+                    background, self._buffers, polygon_count,
+                    image_width, image_height,
+                    x0, y0, x1, y1
+                )
+
+                return output
+
+            except Exception:
+                self.resolve(False)
+                raise
+
+        # Adición, reordenamiento u otro cambio estructural:
+        # construir buffers temporales sin tocar el estado aceptado.
+        candidate_buffers = self._build_buffers(candidate)
+
+        self._pending = {
+            "type": "rebuild",
+            "candidate": candidate,
+            "buffers": candidate_buffers,
+        }
+
+        try:
+            output = self._call_c(
+                background, candidate_buffers, polygon_count,
+                image_width, image_height,
+                x0, y0, x1, y1
+            )
+
+            return output
+
+        except Exception:
+            self.resolve(False)
+            raise
+
+    def resolve(self, accepted):
+        """
+        Confirma o revierte la última renderización candidata.
+        accepted=True: conservar la mutación.
+        accepted=False: recuperar el estado anterior.
+        """
+
+        if self._pending is None:
+            return
+
+        pending = self._pending
+
+        if pending["type"] == "replacement":
+            if accepted:
+                self._polys = pending["candidate"]
+
+            else:
+                vertices, offsets, colors, alphas = self._buffers
+
+                i = pending["index"]
+                start = pending["start"]
+                end = pending["end"]
+
+                vertices[start * 2:end * 2] = pending["old_vertices"]
+                colors[i * 3:i * 3 + 3] = pending["old_colors"]
+                alphas[i] = pending["old_alpha"]
+
+        elif pending["type"] == "rebuild":
+            if accepted:
+                self._polys = pending["candidate"]
+                self._buffers = pending["buffers"]
+
+        self._pending = None
+
 
 def random_poly(w, h, target_arr, kind="triangle"):
     n_pts = {"triangle": 3, "quad": 4}.get(kind, 3)
@@ -222,6 +402,11 @@ class Canvas:
         new_err = float(np.sum((new_region - target_region) ** 2))
 
         delta = new_err - old_err
+
+        # Confirmar o revertir los buffers del renderer.
+        if self.c_renderer is not None:
+            self.c_renderer.resolve(delta < 0)
+
         return delta, new_region, (x0, y0, x1, y1), new_polys
 
     def apply(self, new_region, bbox, new_polys, delta):
