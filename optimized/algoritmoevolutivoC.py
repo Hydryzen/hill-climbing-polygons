@@ -159,6 +159,105 @@ class CRenderer:
 
         return i, old, new
 
+
+    def _find_single_reorder(self, polys):
+        if self._polys is None or len(polys) != len(self._polys):
+            return None
+
+        old_indices = {id(p): i for i, p in enumerate(self._polys)}
+
+        try:
+            positions = tuple(old_indices[id(p)] for p in polys)
+        except KeyError:
+            return None
+
+        original = tuple(range(len(polys)))
+
+        if positions == original:
+            return None
+
+        i = next(
+            j for j, (a, b) in enumerate(zip(positions, original))
+            if a != b
+        )
+
+        possibilities = {
+            (positions[i], i),
+            (i, positions.index(i)),
+        }
+
+        valid = []
+
+        for old_idx, new_idx in possibilities:
+            expected = list(original)
+            moved = expected.pop(old_idx)
+            expected.insert(new_idx, moved)
+
+            if tuple(expected) == positions:
+                valid.append((old_idx, new_idx))
+
+        return valid[0] if valid else None
+
+    def _move_buffer_entry(self, old_idx, new_idx):
+        vertices, offsets, colors, alphas = self._buffers
+
+        if old_idx == new_idx:
+            return
+
+        lengths = np.diff(offsets)
+
+        start = int(offsets[old_idx])
+        end = int(offsets[old_idx + 1])
+        count = end - start
+
+        segment = vertices[start * 2:end * 2].copy()
+        color = colors[old_idx * 3:old_idx * 3 + 3].copy()
+        alpha = alphas[old_idx].copy()
+
+        if new_idx < old_idx:
+            dest = int(offsets[new_idx])
+
+            shifted = vertices[dest * 2:start * 2].copy()
+
+            vertices[(dest + count) * 2:end * 2] = shifted
+            vertices[dest * 2:(dest + count) * 2] = segment
+
+            shifted_colors = colors[new_idx * 3:old_idx * 3].copy()
+            shifted_alphas = alphas[new_idx:old_idx].copy()
+
+            colors[(new_idx + 1) * 3:(old_idx + 1) * 3] = shifted_colors
+            colors[new_idx * 3:new_idx * 3 + 3] = color
+
+            alphas[new_idx + 1:old_idx + 1] = shifted_alphas
+            alphas[new_idx] = alpha
+
+            lengths[new_idx + 1:old_idx + 1] = lengths[new_idx:old_idx].copy()
+
+        else:
+            dest = int(offsets[new_idx + 1]) - count
+
+            shifted = vertices[end * 2:(dest + count) * 2].copy()
+
+            vertices[start * 2:dest * 2] = shifted
+            vertices[dest * 2:(dest + count) * 2] = segment
+
+            shifted_colors = colors[(old_idx + 1) * 3:(new_idx + 1) * 3].copy()
+            shifted_alphas = alphas[old_idx + 1:new_idx + 1].copy()
+
+            colors[old_idx * 3:new_idx * 3] = shifted_colors
+            colors[new_idx * 3:new_idx * 3 + 3] = color
+
+            alphas[old_idx:new_idx] = shifted_alphas
+            alphas[new_idx] = alpha
+
+            lengths[old_idx:new_idx] = lengths[old_idx + 1:new_idx + 1].copy()
+
+        lengths[new_idx] = count
+        offsets[0] = 0
+        np.cumsum(lengths, out=offsets[1:])
+
+
+
     def render(self, background, polys, image_width, image_height,
                x0, y0, x1, y1):
 
@@ -182,7 +281,6 @@ class CRenderer:
 
             self._polys = candidate
             self._buffers = buffers
-
             return output
 
         # No ha cambiado ningún polígono ni su orden.
@@ -193,9 +291,9 @@ class CRenderer:
                 x0, y0, x1, y1
             )
 
+        # Caso incremental: reemplazo de un polígono.
         replacement = self._find_single_replacement(candidate)
 
-        # Caso incremental: se ha modificado un único polígono.
         if replacement is not None:
             i, old, new = replacement
 
@@ -228,19 +326,43 @@ class CRenderer:
                 colors[i * 3:i * 3 + 3] = new.color
                 alphas[i] = new.alpha
 
-                output = self._call_c(
+                return self._call_c(
                     background, self._buffers, polygon_count,
                     image_width, image_height,
                     x0, y0, x1, y1
                 )
 
-                return output
+            except Exception:
+                self.resolve(False)
+                raise
+
+        # Caso incremental: mover un único polígono.
+        reorder = self._find_single_reorder(candidate)
+
+        if reorder is not None:
+            old_idx, new_idx = reorder
+
+            self._pending = {
+                "type": "reorder",
+                "candidate": candidate,
+                "old_idx": old_idx,
+                "new_idx": new_idx,
+            }
+
+            try:
+                self._move_buffer_entry(old_idx, new_idx)
+
+                return self._call_c(
+                    background, self._buffers, polygon_count,
+                    image_width, image_height,
+                    x0, y0, x1, y1
+                )
 
             except Exception:
                 self.resolve(False)
                 raise
 
-        # Adición, reordenamiento u otro cambio estructural:
+        # Adición u otro cambio estructural:
         # construir buffers temporales sin tocar el estado aceptado.
         candidate_buffers = self._build_buffers(candidate)
 
@@ -251,13 +373,11 @@ class CRenderer:
         }
 
         try:
-            output = self._call_c(
+            return self._call_c(
                 background, candidate_buffers, polygon_count,
                 image_width, image_height,
                 x0, y0, x1, y1
             )
-
-            return output
 
         except Exception:
             self.resolve(False)
@@ -290,13 +410,21 @@ class CRenderer:
                 colors[i * 3:i * 3 + 3] = pending["old_colors"]
                 alphas[i] = pending["old_alpha"]
 
+        elif pending["type"] == "reorder":
+            if accepted:
+                self._polys = pending["candidate"]
+            else:
+                self._move_buffer_entry(
+                    pending["new_idx"],
+                    pending["old_idx"]
+                )
+
         elif pending["type"] == "rebuild":
             if accepted:
                 self._polys = pending["candidate"]
                 self._buffers = pending["buffers"]
 
         self._pending = None
-
 
 def random_poly(w, h, target_arr, kind="triangle"):
     n_pts = {"triangle": 3, "quad": 4}.get(kind, 3)
