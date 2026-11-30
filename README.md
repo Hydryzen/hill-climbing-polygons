@@ -6,11 +6,14 @@
 
 This project implements an image reconstruction algorithm using semi-transparent polygons and a **(1+1) Hill-Climbing optimization strategy**.
 
-The algorithm takes a reference image and generates an approximate representation composed of triangles and quadrilaterals. Polygon attributes such as position, color, and opacity are iteratively modified to minimize the Mean Squared Error (MSE) between the generated image and the original.
+Given a reference image, the algorithm generates an approximation composed of triangles or quadrilaterals. Polygon attributes such as position, color, and opacity are iteratively modified to minimize the Mean Squared Error (MSE) between the generated image and the original.
 
-The project includes an original Python implementation and an optimized implementation using a custom C rendering engine integrated with Python through `ctypes`.
+The project contains two main implementations:
 
-The optimized implementation combines local region rendering with incremental buffer updates to reduce computational overhead during the optimization process.
+- **Original:** A Python implementation using Pillow for rendering.
+- **Optimized:** A Python implementation integrated with a custom C rendering engine through `ctypes`.
+
+The optimized implementation combines local region rendering, incremental buffer updates, and specialized polygon reordering to reduce computational overhead during optimization.
 
 ## Results
 
@@ -31,20 +34,19 @@ hill-climbing-polygons/
 ├── README.md
 │
 └── optimized/
-    ├── algoritmoevolutivo.py
-    ├── algoritmoevolutivoC.py
+    ├── algoritmoevolutivoC_incrementalcopia.py
     ├── renderer.c
     └── tests/
         ├── test_renderer.py
         ├── benchmark_renderer.py
-        └── comparar_100k.sh
+        └── comparar_tres_versiones.sh
 ```
 
 The root directory contains the original Python implementation and the reference image.
 
-The `optimized/` directory contains the optimized implementations. Python handles the optimization logic, while the custom C renderer executes the computationally intensive rendering operations.
+The `optimized/` directory contains the final optimized implementation. Python manages the optimization process, while the custom C renderer performs the computationally intensive rendering operations.
 
-The `tests/` directory contains rendering equivalence tests and performance benchmarks.
+The `tests/` directory contains rendering correctness tests and performance benchmarks.
 
 ## Design Decisions
 
@@ -52,15 +54,13 @@ The `tests/` directory contains rendering equivalence tests and performance benc
 
 The (1+1) Hill-Climbing strategy maintains a single candidate solution and iteratively accepts mutations that improve the objective function.
 
-This keeps the implementation lightweight and reduces memory overhead while providing a straightforward optimization process.
+This keeps the implementation lightweight, reduces memory overhead, and provides a straightforward optimization process.
 
 ### Local Region Rendering
 
-Recalculating the MSE of the entire image after every mutation is computationally expensive.
+Recalculating the entire image after every mutation is computationally expensive.
 
-To reduce this cost, I implemented a local region rendering approach: only the bounding box affected by a mutated polygon is recalculated.
-
-This avoids unnecessary full-image rendering operations and significantly improves computational efficiency.
+To reduce this cost, the algorithm recalculates only the bounding box affected by a mutated polygon. This avoids unnecessary full-image rendering and error calculations.
 
 ### C Renderer Integration
 
@@ -70,15 +70,27 @@ This allows the optimization logic to remain in Python while computationally int
 
 ### Incremental Buffer Updates
 
-The initial C implementation rebuilt the rendering buffers whenever the polygon configuration changed.
+Rebuilding all rendering buffers after every polygon modification introduces unnecessary overhead.
 
-The incremental implementation reduces this overhead by detecting single-polygon modifications and updating only the corresponding buffer segment.
+The optimized renderer detects single-polygon modifications and updates only the corresponding buffer segments when possible.
 
-When a mutation is accepted, the pending buffer changes are committed. When rejected, the previous rendering state is restored.
+The renderer uses a transactional approach:
 
-Structural modifications, such as adding or reordering polygons, are handled separately to maintain consistency.
+- Candidate changes are applied to the rendering buffers.
+- Accepted mutations are committed.
+- Rejected mutations are rolled back to restore the previous state.
 
-This approach avoids unnecessary buffer reconstruction and significantly reduces the overhead of each optimization iteration.
+Structural modifications that cannot be handled through direct updates use a separate buffer reconstruction path.
+
+### Optimized Polygon Reordering
+
+Polygon order affects the final rendered image because polygons can overlap.
+
+In the original incremental implementation, reordering a polygon required rebuilding the rendering buffers.
+
+The final implementation detects when a mutation consists of moving a single polygon from one position to another. Instead of rebuilding all buffers, it moves the corresponding vertex, color, and alpha data directly within the existing arrays.
+
+This preserves the rendering order while avoiding unnecessary buffer reconstruction.
 
 ### Checkpointing
 
@@ -88,60 +100,36 @@ The implementation includes an automatic checkpointing system that saves the cur
 
 Interrupted executions can resume from a previous checkpoint without losing previously accumulated progress.
 
-## Performance Benchmarks
+## Performance Benchmark
 
-Two different benchmarks were conducted to evaluate rendering performance and overall algorithm execution.
+The original Python implementation and the final optimized C implementation were evaluated using the same configuration.
 
-### 1. Complete Algorithm Comparison
+**Configuration:**
 
-The original Python implementation and the incremental C implementation were evaluated using the same configuration:
-
-- Attempts: 100,000
-- Polygons: 600
+- Attempts: 10,000
+- Maximum polygons: 600
 - Random seed: 42
 - Polygon shape: Triangle
 
-| Metric | Python Original | C Incremental |
+| Metric | Original Python | Optimized C |
 | :--- | ---: | ---: |
-| Execution time | 305.53 s | 47.37 s |
-| Final MSE | 672.583 | 683.792 |
+| Execution time | 17.75 s | 2.96 s |
+| Final MSE | 2697.661 | 2675.298 |
 | Polygons | 600 | 600 |
 
-**Performance improvement:**
+**Performance results:**
 
-- **6.45× speedup.**
-- **84.50% reduction in execution time.**
-- Approximately 4 minutes and 18 seconds saved.
+- **5.997× speedup.**
+- **83.32% reduction in execution time.**
+- **14.79 seconds saved** per execution.
 
-The final MSE values were calculated directly from the generated images against the reference image.
+The optimized implementation completed the benchmark in approximately one-sixth of the original execution time.
 
-The implementations do not produce identical optimization trajectories, even with the same random seed. Small differences in rendering and optimization decisions can lead to different accepted mutations over time.
+The final MSE values are not identical because differences in rendering and numerical calculations can change the optimization trajectory, even when both implementations use the same random seed.
 
-The C implementation obtained a final MSE approximately 1.67% higher than the Python implementation in this benchmark. The resulting images were visually similar, despite differences in their underlying polygon configurations.
+In this benchmark, the optimized implementation obtained a final MSE approximately 0.83% lower than the original implementation.
 
-### 2. Isolated Renderer Benchmark
-
-The rendering engines were also compared independently.
-
-Configuration:
-
-- Resolution: 256 × 256.
-- Polygons: 100.
-- Executions: 30.
-- Exact pixel equivalence verified before timing.
-
-| Metric | C | Pillow |
-| :--- | ---: | ---: |
-| Median execution time | 0.948 ms | 152.352 ms |
-| Mean execution time | 0.915 ms | 142.690 ms |
-
-**Results:**
-
-- 160.64× speedup.
-- 99.38% reduction in rendering time.
-- Exact pixel equivalence in the tested configuration.
-
-These results correspond to the isolated renderer benchmark, not the complete optimization algorithm.
+These results measure the complete optimization process, rather than the rendering engine in isolation.
 
 ## Installation
 
@@ -167,6 +155,17 @@ pip install -r requirements.txt
 
 ## Usage
 
+### Run the Original Implementation
+
+```bash
+python3 hill_climbing.py ruka_referencia.png \
+    --attempts 10000 \
+    --n 600 \
+    --seed 42 \
+    --shape triangle \
+    --out resultados_original
+```
+
 ### Compile the C Renderer
 
 ```bash
@@ -174,7 +173,15 @@ gcc -O3 -shared -fPIC optimized/renderer.c \
     -o optimized/renderer.so -lm
 ```
 
-### Run the Optimized Implementation
+### Run the Final Optimized Implementation
 
 ```bash
-python3 optimized/algoritmoe
+python3 optimized/algoritmoevolutivoC_incrementalcopia.py \
+    ruka_referencia.png \
+    --renderer c \
+    --attempts 10000 \
+    --n 600 \
+    --seed 42 \
+    --shape triangle \
+    --out resultados_optimized
+```
