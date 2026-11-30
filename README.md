@@ -38,8 +38,7 @@ hill-climbing-polygons/
     ├── renderer.c
     └── tests/
         ├── test_renderer.py
-        ├── benchmark_renderer.py
-        └── comparar_tres_versiones.sh
+        └── benchmark_renderer.py
 ```
 
 The root directory contains the original Python implementation and the reference image.
