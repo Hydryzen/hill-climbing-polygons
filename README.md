@@ -34,7 +34,7 @@ hill-climbing-polygons/
 ├── README.md
 │
 └── optimized/
-    ├── algoritmoevolutivoC_incrementalcopia.py
+    ├── algoritmoevolutivoC.py
     ├── renderer.c
     └── tests/
         ├── test_renderer.py
