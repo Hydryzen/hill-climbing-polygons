@@ -590,23 +590,27 @@ def run(target_path, out_dir, n_polys=600, attempts=200000,
     target_img = Image.open(target_path).convert("RGB")
     w, h = target_img.size
     target_arr = np.array(target_img)
+
     if renderer == "c":
         c_renderer = CRenderer(renderer_lib)
         print("Renderizador: C")
     else:
         c_renderer = None
         print("Renderizador: Python/Pillow")
-    ckpt = load_checkpoint(checkpoint_path)
-    if ckpt and ckpt["w"] == w and ckpt["h"] == h:
-    seed = ckpt["seed"]
 
-    if "random_state" in ckpt:
-        random.setstate(ckpt["random_state"])
-        np.random.set_state(ckpt["numpy_random_state"])
-    else:
-        # Compatibilidad con checkpoints antiguos.
-        random.seed(seed)
-        np.random.seed(seed)
+    ckpt = load_checkpoint(checkpoint_path)
+
+    if ckpt and ckpt["w"] == w and ckpt["h"] == h:
+        seed = ckpt["seed"]
+
+        if "random_state" in ckpt:
+            random.setstate(ckpt["random_state"])
+            np.random.set_state(ckpt["numpy_random_state"])
+        else:
+            # Compatibilidad con checkpoints antiguos.
+            random.seed(seed)
+            np.random.seed(seed)
+
         bg = ckpt["bg"]
         canvas = Canvas(
             w, h, bg, target_arr,
@@ -614,17 +618,26 @@ def run(target_path, out_dir, n_polys=600, attempts=200000,
             c_renderer=c_renderer
         )
         start_attempt = ckpt["attempt"]
-        print(f"Reanudando desde intento {start_attempt} "
-              f"({len(canvas.polys)} polígonos ya aceptados)")
+
+        print(
+            f"Reanudando desde intento {start_attempt} "
+            f"({len(canvas.polys)} polígonos ya aceptados)"
+        )
+
     else:
         random.seed(seed)
         np.random.seed(seed)
-        bg = tuple(int(c) for c in target_arr.reshape(-1, 3).mean(axis=0))
+
+        bg = tuple(
+            int(c) for c in target_arr.reshape(-1, 3).mean(axis=0)
+        )
+
         canvas = Canvas(
             w, h, bg, target_arr,
             c_renderer=c_renderer
         )
         start_attempt = 0
+
         print(f"Empezando desde cero. Imagen: {w}x{h}")
 
     # Guardar checkpoint si llega Ctrl+C o el sistema manda SIGTERM
@@ -737,4 +750,3 @@ if __name__ == "__main__":
     renderer=args.renderer,
     renderer_lib=args.renderer_lib
     )
-
