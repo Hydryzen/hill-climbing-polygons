@@ -99,36 +99,6 @@ The implementation includes an automatic checkpointing system that saves the cur
 
 Interrupted executions can resume from a previous checkpoint without losing previously accumulated progress.
 
-## Performance Benchmark
-
-The original Python implementation and the final optimized C implementation were evaluated using the same configuration.
-
-**Configuration:**
-
-- Attempts: 10,000
-- Maximum polygons: 600
-- Random seed: 42
-- Polygon shape: Triangle
-
-| Metric | Original Python | Optimized C |
-| :--- | ---: | ---: |
-| Execution time | 17.75 s | 2.96 s |
-| Final MSE | 2697.661 | 2675.298 |
-| Polygons | 600 | 600 |
-
-**Performance results:**
-
-- **5.997× speedup.**
-- **83.32% reduction in execution time.**
-- **14.79 seconds saved** per execution.
-
-The optimized implementation completed the benchmark in approximately one-sixth of the original execution time.
-
-The final MSE values are not identical because differences in rendering and numerical calculations can change the optimization trajectory, even when both implementations use the same random seed.
-
-In this benchmark, the optimized implementation obtained a final MSE approximately 0.83% lower than the original implementation.
-
-These results measure the complete optimization process, rather than the rendering engine in isolation.
 
 ## Installation
 
