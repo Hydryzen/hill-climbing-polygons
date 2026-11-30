@@ -117,13 +117,13 @@ class CRenderer:
         if rw <= 0 or rh <= 0:
             return None
 
-        active = [
-            p for p in polys
-            if not (p.bbox(image_width, image_height)[2] <= x0
-                    or p.bbox(image_width, image_height)[0] >= x1
-                    or p.bbox(image_width, image_height)[3] <= y0
-                    or p.bbox(image_width, image_height)[1] >= y1)
-        ]
+        active = []
+
+        for p in polys:
+            bx0, by0, bx1, by1 = p.bbox(image_width, image_height)
+
+            if not (bx1 <= x0 or bx0 >= x1 or by1 <= y0 or by0 >= y1):
+                active.append(p)
 
         n = len(active)
         if n == 0:
