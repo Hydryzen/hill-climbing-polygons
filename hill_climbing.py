@@ -116,10 +116,16 @@ def save_checkpoint(path, polys, attempt, seed, bg, w, h):
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
         pickle.dump({
-            "polys": polys, "attempt": attempt, "seed": seed,
-            "bg": bg, "w": w, "h": h,
+            "polys": polys,
+            "attempt": attempt,
+            "seed": seed,
+            "bg": bg,
+            "w": w,
+            "h": h,
+            "random_state": random.getstate(),
+            "numpy_random_state": np.random.get_state(),
         }, f)
-    os.replace(tmp, path)  # escritura atómica: no corrompe si se corta la luz/proceso
+    os.replace(tmp, path) # escritura atómica: no corrompe si se corta la luz/proceso
 
 
 def load_checkpoint(path):
@@ -145,8 +151,16 @@ def run(target_path, out_dir, n_polys=600, attempts=200000, shape="triangle",
 
     ckpt = load_checkpoint(checkpoint_path)
     if ckpt and ckpt["w"] == w and ckpt["h"] == h:
-        random.seed(ckpt["seed"])
-        np.random.seed(ckpt["seed"])
+        seed = ckpt["seed"]
+
+        if "random_state" in ckpt and "numpy_random_state" in ckpt:
+            random.setstate(ckpt["random_state"])
+            np.random.set_state(ckpt["numpy_random_state"])
+        else:
+            # Compatibilidad con checkpoints antiguos.
+            random.seed(seed)
+            np.random.seed(seed)
+
         bg = ckpt["bg"]
         canvas = Canvas(w, h, bg, target_arr, polys=ckpt["polys"])
         start_attempt = ckpt["attempt"]
