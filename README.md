@@ -1,151 +1,70 @@
 # Polygon Evolution Algorithm
 
-<img width="425" height="686" alt="Evolution result" src="https://github.com/user-attachments/assets/f9ade39e-fbb0-426a-a5e2-7881c9077855" />
+Image reconstruction with semi-transparent polygons using (1+1) Hill-Climbing.
 
-## Description
+Starting from a flat background, the algorithm approximates a reference image by moving, recoloring, and adjusting the opacity of triangles or quadrilaterals to minimize MSE.
 
-This project implements an image reconstruction algorithm using semi-transparent polygons and a **(1+1) Hill-Climbing optimization strategy**.
+## Implementations
 
-Given a reference image, the algorithm generates an approximation composed of triangles or quadrilaterals. Polygon attributes such as position, color, and opacity are iteratively modified to minimize the Mean Squared Error (MSE) between the generated image and the original.
+- hill_climbing.py — Python + Pillow (reference).
+- optimized/algoritmoevolutivoC.py — Python + C renderer via ctypes.
 
-The project contains two main implementations:
-
-- **Original:** A Python implementation using Pillow for rendering.
-- **Optimized:** A Python implementation integrated with a custom C rendering engine through `ctypes`.
-
-The optimized implementation combines local region rendering, incremental buffer updates, and specialized polygon reordering to reduce computational overhead during optimization.
+The optimized version renders only the affected bounding box and reuses buffers across calls.
 
 ## Results
 
-The following results were obtained using a custom reference image created by the author.
-
-| Original image | Attempt 5,000 | Attempt 2,000,000 |
+| Original | Attempt 5,000 | Attempt 2,000,000 |
 | :---: | :---: | :---: |
-| <img width="200" alt="Original image" src="https://github.com/user-attachments/assets/fe535532-81c7-4d38-b320-d0d65774b43b" /> | <img width="200" alt="Attempt 5000" src="https://github.com/user-attachments/assets/c8caee4f-605b-43de-a635-ba24ade53564" /> | <img width="200" alt="Attempt 2000000" src="https://github.com/user-attachments/assets/0633f889-f62d-4e1c-9ff0-bf9afee54509" /> |
+| <img width="200" src="https://github.com/user-attachments/assets/fe535532-81c7-4d38-b320-d0d65774b43b" /> | <img width="200" src="https://github.com/user-attachments/assets/c8caee4f-605b-43de-a635-ba24ade53564" /> | <img width="200" src="https://github.com/user-attachments/assets/0633f889-f62d-4e1c-9ff0-bf9afee54509" /> |
 
-## Technical Architecture
+## Layout
 
-```text
 hill-climbing-polygons/
-│
 ├── hill_climbing.py
 ├── ruka_referencia.png
 ├── requirements.txt
 ├── README.md
-│
 └── optimized/
     ├── algoritmoevolutivoC.py
-    ├── renderer.c
-```
+    └── renderer.c
 
-The root directory contains the original Python implementation and the reference image.
+## Design decisions
 
-The `optimized/` directory contains the final optimized implementation. Python manages the optimization process, while the custom C renderer performs the computationally intensive rendering operations.
-
-## Design Decisions
-
-### Why (1+1) Hill-Climbing instead of a Genetic Algorithm?
-
-The (1+1) Hill-Climbing strategy maintains a single candidate solution and iteratively accepts mutations that improve the objective function.
-
-This keeps the implementation lightweight, reduces memory overhead, and provides a straightforward optimization process.
-
-### Local Region Rendering
-
-Recalculating the entire image after every mutation is computationally expensive.
-
-To reduce this cost, the algorithm recalculates only the bounding box affected by a mutated polygon. This avoids unnecessary full-image rendering and error calculations.
-
-### C Renderer Integration
-
-To further improve performance, I implemented a custom rendering engine in C and integrated it with Python using `ctypes`.
-
-This allows the optimization logic to remain in Python while computationally intensive rendering operations are executed in compiled C code.
-
-### Incremental Buffer Updates
-
-Rebuilding all rendering buffers after every polygon modification introduces unnecessary overhead.
-
-The optimized renderer detects single-polygon modifications and updates only the corresponding buffer segments when possible.
-
-The renderer uses a transactional approach:
-
-- Candidate changes are applied to the rendering buffers.
-- Accepted mutations are committed.
-- Rejected mutations are rolled back to restore the previous state.
-
-Structural modifications that cannot be handled through direct updates use a separate buffer reconstruction path.
-
-### Optimized Polygon Reordering
-
-Polygon order affects the final rendered image because polygons can overlap.
-
-In the original incremental implementation, reordering a polygon required rebuilding the rendering buffers.
-
-The final implementation detects when a mutation consists of moving a single polygon from one position to another. Instead of rebuilding all buffers, it moves the corresponding vertex, color, and alpha data directly within the existing arrays.
-
-This preserves the rendering order while avoiding unnecessary buffer reconstruction.
-
-### Checkpointing
-
-Long-running optimization processes need to preserve their progress.
-
-The implementation includes an automatic checkpointing system that saves the current polygon configuration and optimization state.
-
-Interrupted executions can resume from a previous checkpoint without losing previously accumulated progress.
-
+- (1+1) Hill-Climbing instead of a genetic algorithm: single candidate, minimal memory, straightforward flow.
+- Local rendering: only the mutated polygon's bounding box is re-rendered, not the whole image.
+- C renderer via ctypes: optimization logic stays in Python; heavy rasterization runs in C.
+- Bbox filtering in Python: only polygons intersecting the mutated region are serialized and sent to C, instead of rebuilding all buffers every attempt.
+- Checkpointing: periodic saves plus SIGINT/SIGTERM handling; resumes automatically on restart.
 
 ## Installation
 
-Clone the repository:
-
-```bash
 git clone https://github.com/Hydryzen/hill-climbing-polygons.git
 cd hill-climbing-polygons
-```
-
-Install Python dependencies:
-
-```bash
 pip install -r requirements.txt
-```
 
-**Prerequisites:**
-
-- Python 3.8+
-- NumPy >= 1.24.0
-- Pillow >= 10.0.0
-- GCC (required for compiling the C renderer)
+Requirements: Python 3.8+, NumPy >= 1.24, Pillow >= 10.0, GCC.
 
 ## Usage
 
-### Run the Original Implementation
+### Original
 
-```bash
 python3 hill_climbing.py ruka_referencia.png \
-    --attempts 10000 \
-    --n 600 \
-    --seed 42 \
-    --shape triangle \
+    --attempts 10000 --n 600 --seed 42 --shape triangle \
     --out resultados_original
-```
 
-### Compile the C Renderer
+### Build the C renderer
 
-```bash
-gcc -O3 -shared -fPIC optimized/renderer.c \
-    -o optimized/renderer.so -lm
-```
+gcc -O3 -shared -fPIC optimized/renderer.c -o optimized/renderer.so -lm
 
-### Run the Final Optimized Implementation
+For maximum performance on the build machine, add -march=native -ffast-math:
 
-```bash
-python3 optimized/algoritmoevolutivoC.py \
-    ruka_referencia.png \
+gcc -O3 -march=native -ffast-math -shared -fPIC optimized/renderer.c -o optimized/renderer.so -lm
+
+Drop -march=native if you plan to move the .so to another machine.
+
+### Optimized
+
+python3 optimized/algoritmoevolutivoC.py ruka_referencia.png \
     --renderer c \
-    --attempts 10000 \
-    --n 600 \
-    --seed 42 \
-    --shape triangle \
+    --attempts 10000 --n 600 --seed 42 --shape triangle \
     --out resultados_optimized
-```
