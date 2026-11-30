@@ -598,8 +598,15 @@ def run(target_path, out_dir, n_polys=600, attempts=200000,
         print("Renderizador: Python/Pillow")
     ckpt = load_checkpoint(checkpoint_path)
     if ckpt and ckpt["w"] == w and ckpt["h"] == h:
-        random.seed(ckpt["seed"])
-        np.random.seed(ckpt["seed"])
+    seed = ckpt["seed"]
+
+    if "random_state" in ckpt:
+        random.setstate(ckpt["random_state"])
+        np.random.set_state(ckpt["numpy_random_state"])
+    else:
+        # Compatibilidad con checkpoints antiguos.
+        random.seed(seed)
+        np.random.seed(seed)
         bg = ckpt["bg"]
         canvas = Canvas(
             w, h, bg, target_arr,
