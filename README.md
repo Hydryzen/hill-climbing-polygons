@@ -36,16 +36,11 @@ hill-climbing-polygons/
 └── optimized/
     ├── algoritmoevolutivoC.py
     ├── renderer.c
-    └── tests/
-        ├── test_renderer.py
-        └── benchmark_renderer.py
 ```
 
 The root directory contains the original Python implementation and the reference image.
 
 The `optimized/` directory contains the final optimized implementation. Python manages the optimization process, while the custom C renderer performs the computationally intensive rendering operations.
-
-The `tests/` directory contains rendering correctness tests and performance benchmarks.
 
 ## Design Decisions
 
