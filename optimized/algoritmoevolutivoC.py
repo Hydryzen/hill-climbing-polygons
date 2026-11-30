@@ -557,8 +557,14 @@ def save_checkpoint(path, polys, attempt, seed, bg, w, h):
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
         pickle.dump({
-            "polys": polys, "attempt": attempt, "seed": seed,
-            "bg": bg, "w": w, "h": h,
+            "polys": polys,
+            "attempt": attempt,
+            "seed": seed,
+            "bg": bg,
+            "w": w,
+            "h": h,
+            "random_state": random.getstate(),
+            "numpy_random_state": np.random.get_state(),
         }, f)
     os.replace(tmp, path)  # escritura atómica: no corrompe si se corta la luz/proceso
 
