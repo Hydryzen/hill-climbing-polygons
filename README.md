@@ -10,6 +10,8 @@ The algorithm takes a reference image and generates an approximate representatio
 
 The project includes an original Python implementation and an optimized implementation using a custom C rendering engine integrated with Python through `ctypes`.
 
+The C implementation uses incremental buffer updates to avoid rebuilding the entire rendering state after every mutation.
+
 ## Results
 
 The following results were obtained using a custom reference image created by the author.
@@ -29,19 +31,24 @@ hill-climbing-polygons/
 ├── README.md
 │
 └── optimized/
+    ├── algoritmoevolutivo.py
     ├── algoritmoevolutivoC.py
     ├── renderer.c
     └── tests/
         ├── test_renderer.py
         ├── benchmark_renderer.py
-        └── comparar_100k.sh
+        ├── comparar_100k.sh
+        ├── comparar_python_incremental.sh
+        └── comparar_checkpoints.py
 ```
 
 The root directory contains the original Python implementation and the reference image.
 
-The `optimized/` directory contains the optimized implementation, where Python handles the optimization logic and the custom C renderer handles computationally intensive rendering operations.
+The `optimized/` directory contains the optimized implementations. Python handles the optimization logic, while the custom C renderer executes the computationally intensive rendering operations.
 
-The `tests/` directory contains rendering equivalence tests and performance benchmarks.
+The C implementation uses incremental rendering buffers, updating only the data associated with a modified polygon whenever possible. Structural changes, such as adding or reordering polygons, are handled separately.
+
+The `tests/` directory contains rendering equivalence tests, performance benchmarks, and scripts for comparing optimization results.
 
 ## Design Decisions
 
@@ -65,39 +72,56 @@ To further improve performance, I implemented a custom rendering engine in C and
 
 This allows the optimization logic to remain in Python while computationally intensive rendering operations are executed in compiled C code.
 
+### Incremental Buffer Updates
+
+The initial C implementation rebuilt the rendering buffers whenever the polygon configuration changed.
+
+The incremental implementation reduces this overhead by detecting single-polygon modifications and updating only the corresponding buffer segment.
+
+When a mutation is rejected, the previous rendering state is restored. When accepted, the pending changes are committed.
+
+Structural modifications, such as adding or reordering polygons, use a separate buffer update path to preserve consistency.
+
+This approach substantially reduces the overhead associated with preparing rendering data for each mutation.
+
 ### Checkpointing
 
 Long-running optimization processes need to preserve their progress.
 
-The implementation includes an automatic checkpointing system that allows interrupted executions to resume without losing previously accumulated progress.
+The implementation includes an automatic checkpointing system that saves the current polygon configuration and optimization state.
+
+Interrupted executions can resume from a previous checkpoint without losing previously accumulated progress.
 
 ## Performance Benchmarks
 
-Two different benchmarks were conducted to evaluate the optimization.
+Two different benchmarks were conducted to evaluate rendering performance and overall algorithm execution.
 
 ### 1. Complete Algorithm Comparison
 
-The Python and C implementations were evaluated using the same configuration:
+The original Python implementation and the incremental C implementation were evaluated using the same configuration:
 
 - Attempts: 100,000
 - Polygons: 600
 - Random seed: 42
+- Polygon shape: Triangle
 
-| Metric | Python | C Renderer |
+| Metric | Python Original | C Incremental |
 | :--- | ---: | ---: |
-| Execution time | 285.21 s | 116.40 s |
-| Final MSE | 672.664 | 683.658 |
-| Accepted mutations | 24,468 | 24,672 |
+| Execution time | 305.53 s | 47.37 s |
+| Final MSE | 672.583 | 683.792 |
+| Polygons | 600 | 600 |
 
 **Performance improvement:**
 
-- 2.45× speedup.
-- 59.2% reduction in execution time.
-- Similar final reconstruction quality.
+- **6.45× speedup.**
+- **84.50% reduction in execution time.**
+- Approximately 4 minutes and 18 seconds saved.
 
-The Python implementation used in this comparison is a previous optimized version that is no longer included in the repository.
+The final MSE values were calculated directly from the generated images against the reference image.
 
-The implementations do not produce identical optimization trajectories, even with the same random seed. The final MSE difference is therefore reported rather than assuming identical behavior.
+The implementations do not produce identical optimization trajectories, even with the same random seed. Small differences in rendering and optimization decisions can lead to different accepted mutations over time.
+
+The C implementation obtained a final MSE approximately 1.67% higher than the Python implementation in this benchmark. The resulting images were visually similar, despite differences in their underlying polygon configurations.
 
 ### 2. Isolated Renderer Benchmark
 
@@ -121,7 +145,7 @@ Configuration:
 - 99.38% reduction in rendering time.
 - Exact pixel equivalence in the tested configuration.
 
-These results correspond to the isolated renderer benchmark, not the complete evolutionary algorithm.
+These results correspond to the isolated renderer benchmark, not the complete optimization algorithm.
 
 ## Installation
 
@@ -181,10 +205,16 @@ Run the isolated renderer benchmark:
 python3 optimized/tests/benchmark_renderer.py
 ```
 
-Run the complete 100,000-attempt comparison:
+Run the Python versus incremental C comparison:
 
 ```bash
-bash optimized/tests/comparar_100k.sh
+bash optimized/tests/comparar_python_incremental.sh
 ```
 
-The C renderer tests compare the output against Pillow to verify pixel-level equivalence in the tested cases.
+Compare the generated checkpoints:
+
+```bash
+python3 optimized/tests/comparar_checkpoints.py
+```
+
+The renderer tests verify pixel-level equivalence against Pillow in the tested configurations. The checkpoint comparison script checks optimization metadata, polygon configurations, and reconstructed images.
