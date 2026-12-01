@@ -1,41 +1,21 @@
+"""Reconstruye una imagen con polígonos mediante una estrategia (1+1).
+
+Este archivo maneja la entrada/salida; el cálculo está en renderer.c, que se
+compila solo la primera vez (y de nuevo si se modifica).
+"""
 import argparse
+import ctypes
+import hashlib
 import os
 import pickle
+import shutil
 import signal
-import sys
+import subprocess
+import tempfile
 import time
+
 import numpy as np
-from PIL import Image, ImageDraw
-import ctypes
-
-
-# ---------------------------------------------------------------------------
-# PRNG rápido (xorshift64*)
-# ---------------------------------------------------------------------------
-
-class FastRNG:
-    __slots__ = ("state",)
-
-    def __init__(self, seed):
-        s = (seed ^ 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
-        self.state = s or 0xDEADBEEFCAFEBABE
-
-    def next_u64(self):
-        x = self.state
-        x ^= (x >> 12) & 0xFFFFFFFFFFFFFFFF
-        x ^= (x << 25) & 0xFFFFFFFFFFFFFFFF
-        x ^= (x >> 27) & 0xFFFFFFFFFFFFFFFF
-        self.state = x
-        return (x * 0x2545F4914F6CDD1D) & 0xFFFFFFFFFFFFFFFF
-
-    def randint(self, a, b):
-        return a + (self.next_u64() % (b - a + 1))
-
-    def random(self):
-        return (self.next_u64() >> 11) * (1.0 / 9007199254740992.0)
-
-    def randrange(self, n):
-        return self.next_u64() % n
+from PIL import Image
 
 
 # ---------------------------------------------------------------------------
@@ -69,124 +49,64 @@ class Poly:
 
 
 # ---------------------------------------------------------------------------
-# CRenderer: filtra por bbox + buffers numpy reutilizados
+# Núcleo en C
 # ---------------------------------------------------------------------------
 
-class CRenderer:
-    def __init__(self, library_path=None):
-        if library_path is None:
-            library_path = os.path.join(
-                os.path.dirname(os.path.abspath(__file__)), "renderer.so"
-            )
-        self.lib = ctypes.CDLL(library_path)
-
-        FloatPtr = ctypes.POINTER(ctypes.c_float)
-        IntPtr = ctypes.POINTER(ctypes.c_int)
-        BytePtr = ctypes.POINTER(ctypes.c_uint8)
-
-        self.lib.render_region_local.argtypes = [
-            FloatPtr, FloatPtr, IntPtr, IntPtr, BytePtr, BytePtr,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ]
-        self.lib.render_region_local.restype = None
-
-        self._v_cap = self._p_cap = 0
-        self._vertices = self._offsets = self._colors = self._alphas = None
-        self._output = None
-        self._out_shape = (0, 0)
-
-    def _ensure_buffers(self, n_polys, total_pts, rh, rw):
-        if self._p_cap < n_polys:
-            cap = max(64, n_polys * 2)
-            self._offsets = np.empty(cap + 1, dtype=np.int32)
-            self._colors = np.empty(cap * 3, dtype=np.uint8)
-            self._alphas = np.empty(cap, dtype=np.uint8)
-            self._p_cap = cap
-        if self._v_cap < total_pts:
-            cap = max(256, total_pts * 2)
-            self._vertices = np.empty(cap * 2, dtype=np.int32)
-            self._v_cap = cap
-        if self._out_shape != (rh, rw):
-            self._output = np.empty((rh, rw, 3), dtype=np.float32)
-            self._out_shape = (rh, rw)
-
-    def render(self, background, polys, image_width, image_height,
-               x0, y0, x1, y1):
-        rh, rw = y1 - y0, x1 - x0
-        if rw <= 0 or rh <= 0:
-            return None
-
-        active = []
-
-        for p in polys:
-            bx0, by0, bx1, by1 = p.bbox(image_width, image_height)
-
-            if not (bx1 <= x0 or bx0 >= x1 or by1 <= y0 or by0 >= y1):
-                active.append(p)
-
-        n = len(active)
-        if n == 0:
-            out = np.empty((rh, rw, 3), dtype=np.float32)
-            out[:] = background
-            return out
-
-        total_pts = sum(len(p.pts) for p in active)
-        self._ensure_buffers(n, total_pts, rh, rw)
-
-        v, o, c, a = self._vertices, self._offsets, self._colors, self._alphas
-
-        o[0] = 0
-        cur = 0
-        for i, p in enumerate(active):
-            for px, py in p.pts:
-                v[cur] = px
-                v[cur + 1] = py
-                cur += 2
-            o[i + 1] = cur // 2
-            c[i * 3] = p.color[0]
-            c[i * 3 + 1] = p.color[1]
-            c[i * 3 + 2] = p.color[2]
-            a[i] = p.alpha
-
-        FloatPtr = ctypes.POINTER(ctypes.c_float)
-        IntPtr = ctypes.POINTER(ctypes.c_int)
-        BytePtr = ctypes.POINTER(ctypes.c_uint8)
-
-        self.lib.render_region_local(
-            self._output.ctypes.data_as(FloatPtr),
-            background.ctypes.data_as(FloatPtr),
-            v.ctypes.data_as(IntPtr),
-            o.ctypes.data_as(IntPtr),
-            c.ctypes.data_as(BytePtr),
-            a.ctypes.data_as(BytePtr),
-            n, image_width, image_height,
-            x0, y0, x1, y1,
-        )
-        return self._output
+MAXV, MAXS = 4, 8         # igual que en renderer.c
+BATCH = 1000              # intentos por llamada (tiempo de reacción a Ctrl+C)
 
 
-# ---------------------------------------------------------------------------
-# Generación de polígonos
-# ---------------------------------------------------------------------------
+class Context(ctypes.Structure):
+    _fields_ = (
+        [(n, ctypes.c_int32) for n in (
+            "width", "height", "max_polys", "quad", "count", "free_slot")]
+        + [("rng", ctypes.c_uint64), ("accepted", ctypes.c_int64),
+           ("total_err", ctypes.c_double)]
+        + [(n, ctypes.c_void_p) for n in (
+            "bg", "target", "canvas", "prefix", "out", "row_range", "order",
+            "pts", "nv", "color", "alpha", "box", "src", "row_count",
+            "spans", "active")]
+    )
 
-def random_poly(rng, w, h, target_arr, kind):
-    n_pts = 3 if kind == "triangle" else 4
-    cx, cy = rng.randint(0, w - 1), rng.randint(0, h - 1)
-    lo = max(4, w // 25)
-    hi = max(8, w // 8)
-    size = rng.randint(lo, hi)
-    pts = []
-    for _ in range(n_pts):
-        px = cx + rng.randint(-size, size)
-        py = cy + rng.randint(-size, size)
-        pts.append((
-            0 if px < 0 else (w - 1 if px > w - 1 else px),
-            0 if py < 0 else (h - 1 if py > h - 1 else py),
-        ))
-    col = target_arr[cy, cx]
-    return Poly(pts, (int(col[0]), int(col[1]), int(col[2])),
-                rng.randint(40, 180), kind)
+
+def build_kernel():
+    source = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "renderer.c")
+    cc = next((c for c in (os.environ.get("CC"), "clang", "gcc", "cc")
+               if c and shutil.which(c)), None)
+    if cc is None:
+        raise SystemExit("No hay compilador de C. En Termux: pkg install clang")
+
+    # En Termux no se puede cargar un .so desde /sdcard: se usa el HOME.
+    cache = os.path.join(os.path.expanduser("~"), ".cache", "ruka")
+    os.makedirs(cache, exist_ok=True)
+    # -ffp-contract=off: sin FMA, mismo redondeo en cualquier CPU.
+    flags = ["-O3", "-funroll-loops", "-ffp-contract=off", "-shared", "-fPIC"]
+    with open(source, "rb") as f:
+        key = f.read() + " ".join([cc] + flags).encode()
+    lib_path = os.path.join(
+        cache, f"renderer_{hashlib.sha1(key).hexdigest()[:12]}.so")
+
+    if not os.path.exists(lib_path):
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            so_path = os.path.join(tmp, "renderer.so")
+            subprocess.run([cc, *flags, source, "-o", so_path, "-lm"],
+                           check=True)
+            os.replace(so_path, lib_path)
+
+    lib = ctypes.CDLL(lib_path)
+    ref = ctypes.POINTER(Context)
+    lib.load_slot.argtypes = [ref, ctypes.c_int]
+    lib.render_full.argtypes = [ref]
+    lib.evolve.argtypes = [ref, ctypes.c_int64]
+    for f in (lib.load_slot, lib.render_full, lib.evolve):
+        f.restype = None
+    return lib
+
+
+def seed_state(seed):
+    s = (seed ^ 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    return s or 0xDEADBEEFCAFEBABE
 
 
 # ---------------------------------------------------------------------------
@@ -194,74 +114,82 @@ def random_poly(rng, w, h, target_arr, kind):
 # ---------------------------------------------------------------------------
 
 class Canvas:
-    def __init__(self, w, h, bg, target_arr, polys=None, c_renderer=None):
+    """Reserva la memoria que usa el núcleo en C (una sola vez)."""
+
+    def __init__(self, w, h, bg, target_arr, max_polys, rng_state,
+                 shape="triangle", polys=()):
+        if max(w, h) > 32767:
+            raise ValueError("La imagen no puede superar 32767 px por lado")
         self.w, self.h = w, h
+        self.lib = build_kernel()
+        slots = max(max_polys, len(polys)) + 1   # +1: slot del candidato
+
+        def zeros(shape_, dtype=np.int32):
+            return np.zeros(shape_, dtype=dtype)
+
         self.bg = np.array(bg, dtype=np.float32)
-        self.target = target_arr.astype(np.float32)
-        self.polys = polys if polys is not None else []
-        self.c_renderer = c_renderer
+        self.target = np.ascontiguousarray(
+            target_arr.transpose(2, 0, 1), dtype=np.float32)
+        self.planes = zeros((3, h, w), np.float32)
+        self.prefix = zeros((h, w + 1), np.float64)
+        self.order = zeros(slots)
+        self.pts = zeros((slots, MAXV, 2))
+        self.nv = zeros(slots)
+        self.color = zeros((slots, 3))
+        self.alpha = zeros(slots)
+        arrays = dict(
+            bg=self.bg, target=self.target, canvas=self.planes,
+            prefix=self.prefix, out=zeros(3 * h * w, np.float32),
+            row_range=zeros((h, 2)), order=self.order, pts=self.pts,
+            nv=self.nv, color=self.color, alpha=self.alpha,
+            box=zeros((slots, 4)), src=zeros((slots, 4), np.float32),
+            row_count=zeros((slots, h), np.uint8),
+            spans=zeros((slots, h, MAXS, 2), np.int16),
+            active=zeros(slots))
+        self._arrays = arrays                    # mantiene viva la memoria
 
-        if self.c_renderer is None:
-            self._scratch = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            self._scratch_draw = ImageDraw.Draw(self._scratch)
+        self.ctx = Context(
+            width=w, height=h, max_polys=max_polys, quad=shape == "quad",
+            count=len(polys), free_slot=len(polys), rng=rng_state,
+            **{k: a.ctypes.data for k, a in arrays.items()})
 
-        self.canvas = self._render_region(0, 0, w, h, self.polys)
-        diff = self.canvas - self.target
-        self.total_sq_err = float(np.einsum("ijk,ijk->", diff, diff))
+        for i, p in enumerate(polys):
+            n = len(p.pts)
+            self.order[i] = i
+            self.pts[i, :n] = p.pts
+            self.nv[i] = n
+            self.color[i] = p.color
+            self.alpha[i] = p.alpha
+            self.lib.load_slot(self.ctx, i)
+        self.lib.render_full(self.ctx)
 
-    def _render_region(self, x0, y0, x1, y1, polys):
-        rw, rh = x1 - x0, y1 - y0
-        if rw <= 0 or rh <= 0:
-            return None
+    def evolve(self, steps):
+        self.lib.evolve(self.ctx, steps)
 
-        if self.c_renderer is not None:
-            return self.c_renderer.render(
-                self.bg, polys, self.w, self.h, x0, y0, x1, y1
-            )
+    @property
+    def polys(self):
+        """Polígonos en orden de capa (formato del checkpoint original)."""
+        result = []
+        for s in self.order[:self.ctx.count]:
+            n = int(self.nv[s])
+            result.append(Poly(
+                [tuple(q) for q in self.pts[s, :n].tolist()],
+                tuple(self.color[s].tolist()), int(self.alpha[s]),
+                "triangle" if n == 3 else "quad"))
+        return result
 
-        region = np.empty((rh, rw, 3), dtype=np.float32)
-        region[:] = self.bg
-        for p in polys:
-            pb0x, pb0y, pb1x, pb1y = p.bbox(self.w, self.h)
-            if pb1x <= x0 or pb0x >= x1 or pb1y <= y0 or pb0y >= y1:
-                continue
-            ix0, iy0 = max(x0, pb0x), max(y0, pb0y)
-            ix1, iy1 = min(x1, pb1x), min(y1, pb1y)
+    @property
+    def total_sq_err(self):
+        return self.ctx.total_err
 
-            self._scratch_draw.polygon(p.pts, fill=(*p.color, p.alpha))
-            larr = np.asarray(
-                self._scratch.crop((ix0, iy0, ix1, iy1)), dtype=np.float32
-            )
-            a = larr[:, :, 3:4] * (1.0 / 255.0)
-
-            sl = region[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0]
-            sl *= (1.0 - a)
-            sl += larr[:, :, :3] * a
-
-            self._scratch.paste((0, 0, 0, 0), (pb0x, pb0y, pb1x, pb1y))
-        return region
-
-    def _region_err(self, x0, y0, x1, y1, region):
-        d = region - self.target[y0:y1, x0:x1, :]
-        return float(np.einsum("ijk,ijk->", d, d))
-
-    def try_mutation(self, new_polys, bbox):
-        x0, y0, x1, y1 = bbox
-        old_err = self._region_err(
-            x0, y0, x1, y1, self.canvas[y0:y1, x0:x1, :]
-        )
-        new_region = self._render_region(x0, y0, x1, y1, new_polys)
-        new_err = self._region_err(x0, y0, x1, y1, new_region)
-        return new_err - old_err, new_region, bbox, new_polys
-
-    def apply(self, new_region, bbox, new_polys, delta):
-        x0, y0, x1, y1 = bbox
-        self.canvas[y0:y1, x0:x1, :] = new_region
-        self.polys = new_polys
-        self.total_sq_err += delta
+    @property
+    def canvas(self):
+        """Lienzo en formato (alto, ancho, 3), float32."""
+        return self.planes.transpose(1, 2, 0)
 
     def to_image(self):
-        return Image.fromarray(np.clip(self.canvas, 0, 255).astype(np.uint8))
+        return Image.fromarray(
+            np.clip(self.canvas, 0, 255).astype(np.uint8))
 
 
 # ---------------------------------------------------------------------------
@@ -272,11 +200,12 @@ def mse(canvas):
     return canvas.total_sq_err / (canvas.w * canvas.h * 3)
 
 
-def save_checkpoint(path, polys, attempt, seed, bg, w, h):
+def save_checkpoint(path, polys, attempt, seed, bg, w, h, rng_state):
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
         pickle.dump({"polys": polys, "attempt": attempt, "seed": seed,
-                     "bg": bg, "w": w, "h": h}, f)
+                     "bg": bg, "w": w, "h": h, "rng_state": rng_state}, f,
+                    protocol=pickle.HIGHEST_PROTOCOL)
     os.replace(tmp, path)
 
 
@@ -292,55 +221,12 @@ def load_checkpoint(path):
 
 
 # ---------------------------------------------------------------------------
-# Mutaciones
-# ---------------------------------------------------------------------------
-
-def _mut_add(plist, rng, w, h, target_arr, shape):
-    p = random_poly(rng, w, h, target_arr, shape)
-    return plist + [p], p.bbox(w, h)
-
-
-def _mut_perturb(plist, idx, rng, w, h):
-    old = plist[idx]
-    new = old.clone()
-    choice = rng.random()
-
-    if choice < 0.5:
-        new.pts = [
-            (0 if (nx := x + rng.randint(-4, 4)) < 0
-             else (w - 1 if nx > w - 1 else nx),
-             0 if (ny := y + rng.randint(-4, 4)) < 0
-             else (h - 1 if ny > h - 1 else ny))
-            for x, y in new.pts
-        ]
-    elif choice < 0.8:
-        r_, g_, b_ = new.color
-        nr, ng, nb = (r_ + rng.randint(-15, 15),
-                      g_ + rng.randint(-15, 15),
-                      b_ + rng.randint(-15, 15))
-        new.color = (0 if nr < 0 else (255 if nr > 255 else nr),
-                     0 if ng < 0 else (255 if ng > 255 else ng),
-                     0 if nb < 0 else (255 if nb > 255 else nb))
-    else:
-        na = new.alpha + rng.randint(-20, 20)
-        new.alpha = 15 if na < 15 else (255 if na > 255 else na)
-
-    ob0, nb0 = old.bbox(w, h), new.bbox(w, h)
-    bbox = (min(ob0[0], nb0[0]), min(ob0[1], nb0[1]),
-            max(ob0[2], nb0[2]), max(ob0[3], nb0[3]))
-    new_list = list(plist)
-    new_list[idx] = new
-    return new_list, bbox
-
-
-# ---------------------------------------------------------------------------
 # Bucle principal
 # ---------------------------------------------------------------------------
 
 def run(target_path, out_dir, n_polys=600, attempts=200000,
         shape="triangle", seed=42, snapshot_every=5000,
-        checkpoint_every=1000, checkpoint_path=None,
-        renderer="python", renderer_lib=None):
+        checkpoint_every=10000, checkpoint_path=None):
 
     os.makedirs(out_dir, exist_ok=True)
     checkpoint_path = checkpoint_path or os.path.join(out_dir, "checkpoint.pkl")
@@ -349,82 +235,69 @@ def run(target_path, out_dir, n_polys=600, attempts=200000,
     w, h = target_img.size
     target_arr = np.array(target_img)
 
-    c_renderer = CRenderer(renderer_lib) if renderer == "c" else None
-    print(f"Renderizador: {'C' if c_renderer else 'Python/Pillow'}")
-
     ckpt = load_checkpoint(checkpoint_path)
     if ckpt and ckpt["w"] == w and ckpt["h"] == h:
-        seed_used = ckpt["seed"]
-        bg = ckpt["bg"]
-        canvas = Canvas(w, h, bg, target_arr,
-                        polys=ckpt["polys"], c_renderer=c_renderer)
+        seed_used, bg = ckpt["seed"], ckpt["bg"]
         start_attempt = ckpt["attempt"]
+        # Un checkpoint del script original no guarda el estado aleatorio:
+        # se usa otra secuencia para no repetir la inicial.
+        state = ckpt.get("rng_state") or seed_state(seed_used + start_attempt)
+        canvas = Canvas(w, h, bg, target_arr, n_polys, state, shape,
+                        ckpt["polys"])
         print(f"Reanudando desde intento {start_attempt} "
-              f"({len(canvas.polys)} polígonos ya aceptados)")
+              f"({canvas.ctx.count} polígonos ya aceptados)")
     else:
-        seed_used = seed
+        seed_used, start_attempt = seed, 0
         bg = tuple(int(c) for c in target_arr.reshape(-1, 3).mean(axis=0))
-        canvas = Canvas(w, h, bg, target_arr, c_renderer=c_renderer)
-        start_attempt = 0
+        canvas = Canvas(w, h, bg, target_arr, n_polys,
+                        seed_state(seed), shape)
         print(f"Empezando desde cero. Imagen: {w}x{h}")
 
-    rng = FastRNG(seed_used)
-    state = {"attempt": start_attempt}
+    def checkpoint():
+        save_checkpoint(checkpoint_path, canvas.polys, attempt,
+                        seed_used, bg, w, h, canvas.ctx.rng)
+
+    # El manejador solo marca la señal: así nunca se guarda un estado a medias.
+    stop = []
 
     def handle_signal(signum, frame):
-        print(f"\nSeñal {signum} recibida — guardando checkpoint...")
-        save_checkpoint(checkpoint_path, canvas.polys, state["attempt"],
-                        seed_used, bg, w, h)
-        canvas.to_image().save(os.path.join(out_dir, "final_interrumpido.png"))
-        sys.exit(0)
+        stop.append(signum)
 
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
     t0 = time.time()
-    accepted = 0
     attempt = start_attempt
 
-    while attempt < attempts:
-        attempt += 1
-        state["attempt"] = attempt
-        polys = canvas.polys
-        r = rng.random()
-
-        if len(polys) < n_polys and r < 0.5:
-            new_polys, bbox = _mut_add(polys, rng, w, h, target_arr, shape)
-        elif polys:
-            idx = rng.randrange(len(polys))
-            new_polys, bbox = _mut_perturb(polys, idx, rng, w, h)
-        else:
-            continue
-
-        delta, new_region, bbox, new_polys = canvas.try_mutation(
-            new_polys, bbox
-        )
-        if delta < 0:
-            canvas.apply(new_region, bbox, new_polys, delta)
-            accepted += 1
+    while attempt < attempts and not stop:
+        # Avanza hasta el siguiente evento: checkpoint, imagen o fin.
+        steps = min(BATCH, attempts - attempt,
+                    checkpoint_every - attempt % checkpoint_every,
+                    snapshot_every - attempt % snapshot_every)
+        canvas.evolve(steps)
+        attempt += steps
 
         if attempt % checkpoint_every == 0:
-            save_checkpoint(checkpoint_path, canvas.polys, attempt,
-                            seed_used, bg, w, h)
+            checkpoint()
 
         if attempt % snapshot_every == 0:
             done = attempt - start_attempt
-            pct = 100.0 * accepted / done if done else 0.0
+            accepted = canvas.ctx.accepted
             print(f"intento {attempt:6d}/{attempts} | polígonos "
-                  f"{len(canvas.polys):3d} | MSE {mse(canvas):8.3f} | "
-                  f"aceptados {accepted:5d} ({pct:.1f}%) | "
+                  f"{canvas.ctx.count:3d} | MSE {mse(canvas):8.3f} | "
+                  f"aceptados {accepted:5d} ({100.0 * accepted / done:.1f}%) | "
                   f"{time.time() - t0:.1f}s")
             canvas.to_image().save(
-                os.path.join(out_dir, f"snap_{attempt:06d}.png")
-            )
+                os.path.join(out_dir, f"snap_{attempt:06d}.png"))
 
-    save_checkpoint(checkpoint_path, canvas.polys, attempt, seed_used, bg, w, h)
-    canvas.to_image().save(os.path.join(out_dir, "final.png"))
-    print(f"\nCompletado en {time.time() - t0:.1f}s. "
-          f"MSE final: {mse(canvas):.3f}, polígonos: {len(canvas.polys)}")
+    checkpoint()
+    if stop:
+        print(f"\nSeñal {stop[0]} recibida: checkpoint guardado.")
+        canvas.to_image().save(os.path.join(out_dir, "final_interrumpido.png"))
+    else:
+        canvas.to_image().save(os.path.join(out_dir, "final.png"))
+        print(f"\nCompletado en {time.time() - t0:.1f}s. "
+              f"MSE final: {mse(canvas):.3f}, polígonos: {canvas.ctx.count}")
     return canvas
 
 
@@ -440,14 +313,11 @@ if __name__ == "__main__":
     ap.add_argument("--attempts", type=int, default=2000000)
     ap.add_argument("--shape", default="triangle", choices=["triangle", "quad"])
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--checkpoint-every", type=int, default=1000)
+    ap.add_argument("--checkpoint-every", type=int, default=10000)
     ap.add_argument("--snapshot-every", type=int, default=5000)
-    ap.add_argument("--renderer", choices=["python", "c"], default="python")
-    ap.add_argument("--renderer-lib", default=None)
     args = ap.parse_args()
 
     run(args.target, args.out, args.n, args.attempts,
         args.shape, args.seed,
         snapshot_every=args.snapshot_every,
-        checkpoint_every=args.checkpoint_every,
-        renderer=args.renderer, renderer_lib=args.renderer_lib)
+        checkpoint_every=args.checkpoint_every)
