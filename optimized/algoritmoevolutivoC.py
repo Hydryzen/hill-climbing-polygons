@@ -225,7 +225,7 @@ def load_checkpoint(path):
 # ---------------------------------------------------------------------------
 
 def run(target_path, out_dir, n_polys=600, attempts=200000,
-        shape="triangle", seed=42, snapshot_every=5000,
+        shape="triangle", seed=42, snapshot_every=10000,
         checkpoint_every=10000, checkpoint_path=None):
 
     os.makedirs(out_dir, exist_ok=True)
@@ -314,7 +314,7 @@ if __name__ == "__main__":
     ap.add_argument("--shape", default="triangle", choices=["triangle", "quad"])
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--checkpoint-every", type=int, default=10000)
-    ap.add_argument("--snapshot-every", type=int, default=5000)
+    ap.add_argument("--snapshot-every", type=int, default=10000)
     args = ap.parse_args()
 
     run(args.target, args.out, args.n, args.attempts,
