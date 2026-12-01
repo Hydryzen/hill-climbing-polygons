@@ -268,7 +268,7 @@ def run(target_path, out_dir, n_polys=600, attempts=200000, shape="triangle",
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("target", default="C:/Users/user/Desktop/python/algoritmo evolutivo/ruka_referencia.png", nargs="?")
-    ap.add_argument("--out", default="resultados_ruka")
+    ap.add_argument("--out", default="resultados_original")
     ap.add_argument("--n", type=int, default=600, help="máximo de polígonos")
     ap.add_argument("--attempts", type=int, default=2000000)
     ap.add_argument("--shape", default="triangle", choices=["triangle", "quad"])
