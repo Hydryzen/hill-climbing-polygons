@@ -82,3 +82,9 @@ python3 optimized/algoritmoevolutivoC.py ruka_referencia.png \
     --attempts 10000 --n 600 --seed 42 --shape triangle \
     --out resultados_optimized
 ```
+
+
+## Documentation
+
+*   **[View Experimental Report (PDF)](https://github.com/Hydryzen/hill-climbing-polygons/blob/main/report/report.pdf)**
+
