@@ -15,7 +15,7 @@ The optimized version renders only local regions and reuses buffers across calls
 
 | Original | Attempt 5,000 | Attempt 2,000,000 |
 | :---: | :---: | :---: |
-| <img width="200" src="https://github.com/user-attachments/assets/fe535532-81c7-4d38-b320-d0d65774b43b" /> | <img width="200" src="https://github.com/user-attachments/assets/c8caee4f-605b-43de-a635-ba24ade53564" /> |<img width="225" height="686" alt="snap_2000000" src="https://github.com/user-attachments/assets/0f8a6924-65dd-44f0-8b9b-b71db679b4e5" />
+| <img width="200" src="https://github.com/user-attachments/assets/fe535532-81c7-4d38-b320-d0d65774b43b" /> | <img width="200" src="https://github.com/user-attachments/assets/c8caee4f-605b-43de-a635-ba24ade53564" /> |<img width="425" height="686" alt="snap_2000000" src="https://github.com/user-attachments/assets/0f8a6924-65dd-44f0-8b9b-b71db679b4e5" />
  |
 
 
